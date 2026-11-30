@@ -1,0 +1,151 @@
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+
+export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Yalnızca POST istekleri desteklenir.' });
+  }
+
+  if (!OPENAI_API_KEY) {
+    return res.status(500).json({ error: 'OPENAI_API_KEY ortam değişkeni tanımlanmamış.' });
+  }
+
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
+    const action = body.action || 'chat';
+
+    // 1) Görsel oluşturma ve atılan fotoğraf üzerinde oynama
+    if (action === 'image') {
+      const promptText = String(body.prompt || '').trim();
+      const sourceImageDataUrl = body.image ? String(body.image) : null;
+
+      let finalPrompt = promptText || 'Yüksek kaliteli, estetik ve detaylı bir görsel';
+
+      if (sourceImageDataUrl && sourceImageDataUrl.startsWith('data:image/')) {
+        const visionResponse = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${OPENAI_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'Kullanıcı bir fotoğraf yükledi ve üzerinde düzenleme istedi. Fotoğraftaki ana özneyi ve kimliği/yapıyı koruyarak kullanıcının istediği değişikliği uygulayan net ve ayrıntılı bir İngilizce görüntü oluşturma promptu yaz. Sadece prompt metnini döndür.'
+              },
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: promptText || 'Enhance lighting, clarity, and overall quality of this photo' },
+                  { type: 'image_url', image_url: { url: sourceImageDataUrl } }
+                ]
+              }
+            ]
+          })
+        });
+
+        const visionJson = await visionResponse.json();
+        const extractedPrompt = visionJson?.choices?.[0]?.message?.content?.trim();
+        if (extractedPrompt) {
+          finalPrompt = extractedPrompt;
+        }
+      }
+
+      const imageResponse = await fetch('https://api.openai.com/v1/images/generations', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${OPENAI_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: 'dall-e-3',
+          prompt: finalPrompt,
+          n: 1,
+          size: '1024x1024'
+        })
+      });
+
+      const imageJson = await imageResponse.json();
+      const imageUrl = imageJson?.data?.[0]?.url;
+
+      if (!imageResponse.ok || !imageUrl) {
+        return res.status(imageResponse.status || 400).json({
+          error: imageJson?.error?.message || 'Görsel oluşturulamadı.'
+        });
+      }
+
+      return res.status(200).json({
+        imageUrl,
+        caption: sourceImageDataUrl
+          ? 'Fotoğrafın üzerinde istediğin düzenlemeyi yaptım!'
+          : 'İstediğin görseli oluşturdum!'
+      });
+    }
+
+    // 2) Sohbet akışı (SSE Stream)
+    const userMessages = Array.isArray(body.messages) ? body.messages : [];
+    const useWebSearch = Boolean(body.webSearch);
+    const typoHint = Boolean(body.typoHint);
+
+    const selectedModel = useWebSearch ? 'gpt-4o-mini-search-preview' : 'gpt-4o-mini';
+
+    const systemPrompt = {
+      role: 'system',
+      content:
+        'Sen CoopAI adlı zeki, samimi ve yardımcı bir yapay zeka asistanısın. Kullanıcıyla akıcı Türkçe konuş.' +
+        (typoHint
+          ? ' Kullanıcının mesajında klavye sürçmesi veya yazım hatası varsa önce samimi bir şekilde yakala ve asıl niyetini anlayarak doğrudan yanıtla.'
+          : '')
+    };
+
+    const openaiResponse = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${OPENAI_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: selectedModel,
+        messages: [systemPrompt, ...userMessages],
+        stream: true
+      })
+    });
+
+    if (!openaiResponse.ok || !openaiResponse.body) {
+      const errText = await openaiResponse.text().catch(() => 'OpenAI API hatası');
+      return res.status(openaiResponse.status || 500).json({ error: errText });
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive'
+    });
+
+    const reader = openaiResponse.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      res.write(decoder.decode(value, { stream: true }));
+    }
+
+    res.end();
+  } catch (err) {
+    if (!res.headersSent) {
+      return res.status(500).json({ error: err?.message || 'Beklenmeyen sunucu hatası' });
+    }
+    res.end();
+  }
+}
